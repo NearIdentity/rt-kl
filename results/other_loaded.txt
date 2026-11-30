@@ -1,0 +1,2 @@
+policy=OTHER prio=0 cpu=1 samples=1000 mlock=yes
+lateness us: min=23.2 mean=218.3 p50=74.8 p99=3597.0 p99.9=3702.4 max=3702.4 missed=0

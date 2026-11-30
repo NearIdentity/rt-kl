@@ -1,0 +1,3 @@
+periodic
+results/*.csv
+__pycache__/

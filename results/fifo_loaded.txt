@@ -1,0 +1,2 @@
+policy=FIFO prio=80 cpu=1 samples=1000 mlock=yes
+lateness us: min=16.6 mean=61.4 p50=24.2 p99=85.9 p99.9=16286.1 max=16286.1 missed=1
