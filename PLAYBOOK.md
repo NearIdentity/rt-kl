@@ -39,17 +39,36 @@ Run the matrix once per preemption model you can reach and keep the results in
 separate directories (e.g. `results-none/`, `results-full/`). This is the main
 lever available without PREEMPT_RT.
 
-## 2. System preparation (physical machines)
-Do these before measuring; undo afterwards. Skip what you cannot change (VMs, CI).
-- CPU frequency: `cpupower frequency-set -g performance` (avoid governor ramp latency).
-- Disable deep C-states if possible (`intel_idle.max_cstate=1` or `/dev/cpu_dma_latency`).
-- Stop noise: `systemctl stop irqbalance`; close browsers/IDEs; disable swap (`swapoff -a`).
-- RT throttling: `cat /proc/sys/kernel/sched_rt_runtime_us` (default 950000 = RT tasks
-  limited to 95% CPU). Leave it at default for the main runs; it protects the box if
-  the thread spins. Only set `-1` for a deliberate experiment.
-- Optional isolation (stronger result): boot with `isolcpus=1 nohz_full=1 rcu_nocbs=1`
-  and run with `--cpu 1`. Record it as a separate configuration.
-- Optional: move IRQs off the test core: `echo 1 > /proc/irq/<n>/smp_affinity` (mask of CPU 0).
+## 2. System preparation and takedown
+Two scripts automate this section. Use them around every measurement session:
+```bash
+sudo scripts/rt_prepare.sh --cpu 1 --dry-run   # preview, changes nothing
+sudo scripts/rt_prepare.sh --cpu 1             # --cpu = the core the test thread is pinned to
+# ... run the matrix (sections 3-4) ...
+sudo scripts/rt_restore.sh                     # undo everything
+```
+`rt_prepare.sh` records every change in `/run/rt-kl-prepare.state`; `rt_restore.sh` replays it
+backwards and deletes it. Running prepare twice is refused, and restore with nothing prepared
+is a no-op. Each step is skipped with a note if the machine doesn't support it (VMs often have
+no cpufreq or C-state control). Reboot also undoes everything, since `/run` and all settings are
+volatile.
+
+What `rt_prepare.sh` does:
+- CPU governor -> `performance` (avoids frequency-ramp latency).
+- Deep C-states off, by holding `/dev/cpu_dma_latency` at 0 in a background process.
+- `irqbalance` stopped.
+- Swap off (`swapoff -a`); restore re-enables the same devices.
+- Every IRQ whose affinity can be changed is moved off the test core. Some (timers, per-CPU
+  IRQs) refuse; that is normal.
+
+What it only checks and reports, never changes:
+- RT throttling: `sched_rt_runtime_us` (default 950000 = RT tasks limited to 95% CPU). Leave it
+  at default for the main runs; it protects the box if the thread spins. Only set `-1` for a
+  deliberate experiment, by hand.
+- `isolcpus`: needs a boot parameter (`isolcpus=1 nohz_full=1 rcu_nocbs=1`) and run with
+  `--cpu 1`. Record it as a separate configuration.
+
+Also do by hand: close browsers and IDEs. Skip the whole section on VMs and CI; it will do little.
 
 ## 3. Smoke test (about 1 minute)
 ```bash
