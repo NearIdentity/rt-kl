@@ -1,0 +1,3 @@
+# Used by scripts/plot_hist.py
+matplotlib>=3.8
+numpy>=1.26
