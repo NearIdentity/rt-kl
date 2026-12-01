@@ -21,9 +21,11 @@ promise hard real-time.
 ```bash
 uname -a
 grep -m1 'model name' /proc/cpuinfo; nproc
-zcat /proc/config.gz | grep -E 'CONFIG_PREEMPT|CONFIG_HZ=|NO_HZ'   # or /boot/config-$(uname -r)
+# /boot/config-* is plain text (not gzipped); /proc/config.gz is gzipped.
+grep -E 'CONFIG_PREEMPT|CONFIG_HZ=|NO_HZ' /boot/config-$(uname -r) \
+  || zcat /proc/config.gz | grep -E 'CONFIG_PREEMPT|CONFIG_HZ=|NO_HZ'
 cat /sys/kernel/realtime 2>/dev/null || echo "no PREEMPT_RT"
-cat /sys/kernel/debug/sched/preempt 2>/dev/null   # PREEMPT_DYNAMIC: none|voluntary|full
+sudo cat /sys/kernel/debug/sched/preempt 2>/dev/null   # PREEMPT_DYNAMIC: active mode in ( )
 ```
 `scripts/run_matrix.sh` saves `uname`, CPU and core count to `results/env.txt`.
 
