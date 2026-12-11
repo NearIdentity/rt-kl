@@ -1,6 +1,7 @@
 # Testing playbook: periodic wakeup latency without PREEMPT_RT
 
 Goal: measure `clock_nanosleep(TIMER_ABSTIME)` wakeup lateness at a 10 ms period
+(the default; `periodic --period-us` changes it, e.g. 1000 for the 1 ms tests in section 9)
 for `SCHED_OTHER` vs `SCHED_FIFO` (prio 80), unloaded vs loaded, on a stock
 (non-PREEMPT_RT) Linux kernel, and judge whether that is good enough for the
 planned OPC UA work.
@@ -81,7 +82,7 @@ Checks:
 - `mlock=yes` in the output. If `no`, raise `ulimit -l` or run as root.
 - FIFO run does not fail with `EPERM`. If it does, use root, `setcap cap_sys_nice+ep`,
   or raise `ulimit -r`.
-- `samples` equals duration / 10 ms.
+- `samples` equals duration / period (60,000 for 600 s at the default 10 ms).
 - `results/histogram.png` is produced.
 
 ## 4. Full run (about 40 minutes)

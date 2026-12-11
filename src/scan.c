@@ -383,13 +383,24 @@ static void usage(const char *prog)
  * main - parse and validate options, run the scan thread, report results.
  *
  * Validation: policy/prio/cpu via rt_parse_opt(); period 100..1000000 us;
- * budget 1..period; duration 1..MAX_DURATION_S; stall-us and stall-every must
- * be given together; no stray arguments.
+ * budget 1..period; duration 1..MAX_DURATION_S; ctl-ms 1..3600000;
+ * logger-pause-s 1..3600; stall-us and stall-every must be given together;
+ * no stray arguments.
+ *
+ * Starts, in order: the optional non-RT logger (--log) and control (--ctl-ms)
+ * threads, pinned to every CPU except the scan CPU, then the scan thread.
  *
  * @argc, @argv: standard command-line arguments.
- * Returns:      0 on success; 1 on setup or output failure; 2 on bad arguments.
- * Output:       stdout: configuration line, scan counters, lateness and exec
- *               statistics; --out FILE: CSV "cycle,lateness_ns,exec_ns".
+ * Returns:      0 on success; 1 on setup or output failure (allocation, PI
+ *               mutex, thread creation, pinning, SCHED_FIFO, file I/O);
+ *               2 on bad arguments.
+ * Output:       stdout: configuration line; scan counters (cycles, overruns,
+ *               watchdog, alarm rises); "log:" (--log) and "control:" (--ctl-ms)
+ *               lines; scan-thread minflt/majflt/context switches; lateness and
+ *               exec statistics in us.
+ *               --out FILE: CSV "cycle,lateness_ns,exec_ns" written after the run.
+ *               --log FILE: CSV "cycle,t_ns,lateness_ns,exec_ns,sine,flags" written
+ *               live by the logger thread.
  */
 int main(int argc, char **argv)
 {
