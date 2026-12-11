@@ -5,6 +5,7 @@
 #ifndef RT_COMMON_H
 #define RT_COMMON_H
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -73,6 +74,12 @@ int rt_setup(const struct rt_opts *o, struct rt_errs *e);
 /* rt_report_errs - print any failure in *e to stderr.
  * Returns 1 if a fatal error was reported (caller should exit 1), else 0. */
 int rt_report_errs(const struct rt_opts *o, const struct rt_errs *e);
+
+/* rt_mutex_init_pi - initialize *m as a priority-inheritance mutex
+ * (pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT)). Every mutex shared
+ * with a real-time thread must be created this way.
+ * Returns 0 on success, otherwise a pthread error number (message not printed). */
+int rt_mutex_init_pi(pthread_mutex_t *m);
 
 /* rt_stats_compute - summarize n samples. SORTS v IN PLACE (ascending), so
  * write any per-cycle output first. n must be >= 1. */

@@ -19,10 +19,21 @@
  * Usage:
  *   scan [--policy other|fifo] [--prio 1..99] [--cpu N]
  *        [--period-us US] [--budget-us US] [--duration SECONDS]
- *        [--out FILE.csv] [--stall-us US --stall-every N]
+ *        [--out FILE.csv] [--log FILE.csv] [--ctl-ms MS]
+ *        [--stall-us US --stall-every N] [--logger-pause-s S]
  *
+ * --out   dump per-cycle lateness/exec after the run (no threads involved).
+ * --log   live per-cycle log: the scan thread pushes records into a lock-free
+ *         SPSC ring (ring.h); a non-RT logger thread, pinned away from the
+ *         scan CPU, drains it to the file. The scan thread never blocks on
+ *         the logger; if the ring fills, records are dropped and counted.
+ * --ctl-ms  start a non-RT control thread that rewrites the alarm threshold
+ *         every MS ms through a mutex shared with the scan thread. That mutex
+ *         is created with PTHREAD_PRIO_INHERIT.
  * --stall-us/--stall-every deliberately burn CPU inside run_logic() every N
- * cycles, to prove the overrun detection works.
+ *         cycles, to prove the overrun detection works.
+ * --logger-pause-s  test hook: the logger sleeps S s before draining, to show
+ *         a stuck logger does not affect the scan thread.
  *
  * Exit status: 0 success, 1 runtime failure, 2 bad command line.
  */
@@ -32,13 +43,16 @@
 #include <malloc.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
+#include "ring.h"
 #include "rt_common.h"
 
 #define DEFAULT_PERIOD_US 1000L          /* 1 ms scan */
@@ -87,7 +101,8 @@ static long duration_s    = 600;
 static int64_t period_ns  = DEFAULT_PERIOD_US * 1000LL;
 static int64_t budget_ns;                 /* 0 = default: half the period */
 static long stall_us, stall_every;
-static const char *out_path;
+static long ctl_ms, logger_pause_s;
+static const char *out_path, *log_path;
 
 /* ----------------------------------------------------------- scan state */
 
@@ -99,6 +114,20 @@ static long     wake_overruns;            /* distinct late-wake episodes */
 static long     alarm_rises;              /* alarm 0->1 transitions (self-check) */
 static int64_t  first_overrun_cycle = -1;
 
+/* Logging: static ring (3 MB .bss), written by the scan thread only. */
+static struct ring ring;
+static atomic_int  scan_done;             /* set by the scan thread when it ends */
+static FILE       *log_file;
+static unsigned long log_written;         /* records the logger wrote */
+
+/* Runtime parameters shared with the control thread. The mutex is a
+ * priority-inheritance mutex: if a low-priority thread holds it while the
+ * scan thread waits, the holder is boosted to the scan priority. */
+static pthread_mutex_t params_mu;
+static struct { double threshold, hysteresis; } params =
+    { ALARM_THRESHOLD, ALARM_HYSTERESIS };
+static unsigned long ctl_updates;
+
 /* Result arrays: preallocated and prefaulted before the loop. */
 static int64_t *lateness, *exec_ns;
 static size_t   nsamples;
@@ -109,6 +138,22 @@ static inline int64_t now_ns(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return ts_ns(&t);
+}
+
+/*
+ * sync_params - copy the runtime parameters (written by the control thread)
+ * into the tag table. Holds params_mu (PI mutex) for a few instructions;
+ * uncontended, this is a single atomic operation with no system call.
+ *
+ * Parameters: none. Returns: nothing. Output: tags[T_THRESHOLD],
+ * tags[T_HYSTERESIS].
+ */
+static void sync_params(void)
+{
+    pthread_mutex_lock(&params_mu);
+    tags[T_THRESHOLD].v.r  = params.threshold;
+    tags[T_HYSTERESIS].v.r = params.hysteresis;
+    pthread_mutex_unlock(&params_mu);
 }
 
 /*
@@ -182,6 +227,8 @@ static void *scan_thread(void *arg)
     /* Prefault result arrays and libm's sin() after mlockall. */
     memset(lateness, 0, nsamples * sizeof *lateness);
     memset(exec_ns, 0, nsamples * sizeof *exec_ns);
+    memset(&ring, 0, sizeof ring);
+    sync_params();
     read_inputs();
 
     if (setup_failed)
@@ -202,6 +249,7 @@ static void *scan_thread(void *arg)
         int64_t wake = now_ns();
         int64_t late = wake - ts_ns(&next);              /* actual - intended */
 
+        sync_params();
         read_inputs();
         run_logic();
         write_outputs();
@@ -224,8 +272,78 @@ static void *scan_thread(void *arg)
             in_wake_overrun = 0;
         }
 
+        if (log_file) {                                  /* wait-free; drops if full */
+            struct log_rec rec = {
+                .cycle = cycle, .t_ns = wake, .lateness_ns = late, .exec_ns = exec,
+                .sine = tags[T_SINE_IN].v.r,
+                .flags = (exec > budget_ns ? LOGF_EXEC_OVERRUN : 0u)
+                       | (late >= period_ns ? LOGF_WAKE_OVERRUN : 0u)
+                       | (tags[T_ALARM_OUT].v.b ? LOGF_ALARM : 0u),
+            };
+            ring_push(&ring, &rec);
+        }
+
         cycle++;
         ts_add_ns(&next, period_ns);   /* exactly one period, never now+period */
+    }
+    atomic_store_explicit(&scan_done, 1, memory_order_release);
+    return NULL;
+}
+
+/*
+ * logger_thread - non-real-time consumer: drains the ring into log_file.
+ * Polls every 5 ms (the scan thread never signals it, so the scan thread
+ * makes no wake-up system call). Keeps draining until the scan thread has
+ * finished and the ring is empty.
+ *
+ * @arg:    unused (NULL).
+ * Returns: NULL. Output: CSV lines "cycle,t_ns,lateness_ns,exec_ns,sine,flags"
+ *          written to log_file; counts them in log_written.
+ */
+static void *logger_thread(void *arg)
+{
+    (void)arg;
+    if (logger_pause_s)
+        sleep((unsigned)logger_pause_s);
+
+    fputs("cycle,t_ns,lateness_ns,exec_ns,sine,flags\n", log_file);
+    struct log_rec r;
+    for (;;) {
+        /* Read the done flag BEFORE draining: if it was already set, every
+         * record is in the ring and this pass is the last one. */
+        int done = atomic_load_explicit(&scan_done, memory_order_acquire);
+        while (ring_pop(&ring, &r) == 0) {
+            fprintf(log_file, "%llu,%lld,%lld,%lld,%.6f,%u\n",
+                    (unsigned long long)r.cycle, (long long)r.t_ns,
+                    (long long)r.lateness_ns, (long long)r.exec_ns, r.sine, r.flags);
+            log_written++;
+        }
+        if (done)
+            break;
+        nanosleep(&(struct timespec){ 0, 5000000 }, NULL);
+    }
+    return NULL;
+}
+
+/*
+ * control_thread - non-real-time writer of the shared parameters. Every
+ * ctl_ms milliseconds it takes params_mu and toggles the alarm threshold
+ * between ALARM_THRESHOLD and 0.5, standing in for an operator or an OPC UA
+ * write. Stops when the scan thread is done.
+ *
+ * @arg:    unused (NULL).
+ * Returns: NULL. Counts its writes in ctl_updates.
+ */
+static void *control_thread(void *arg)
+{
+    (void)arg;
+    struct timespec d = { ctl_ms / 1000, (ctl_ms % 1000) * 1000000L };
+    while (!atomic_load_explicit(&scan_done, memory_order_acquire)) {
+        nanosleep(&d, NULL);
+        pthread_mutex_lock(&params_mu);
+        params.threshold = params.threshold > 0.6 ? 0.5 : ALARM_THRESHOLD;
+        ctl_updates++;
+        pthread_mutex_unlock(&params_mu);
     }
     return NULL;
 }
@@ -240,8 +358,9 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage: %s [--policy other|fifo] [--prio N] [--cpu N] [--period-us US]\n"
-            "          [--budget-us US] [--duration S] [--out FILE]\n"
-            "          [--stall-us US --stall-every N]\n", prog);
+            "          [--budget-us US] [--duration S] [--out FILE] [--log FILE]\n"
+            "          [--ctl-ms MS] [--stall-us US --stall-every N]\n"
+            "          [--logger-pause-s S]\n", prog);
 }
 
 /*
@@ -268,6 +387,9 @@ int main(int argc, char **argv)
         { "out",         required_argument, 0, 'o' },
         { "stall-us",    required_argument, 0, 's' },
         { "stall-every", required_argument, 0, 'e' },
+        { "log",         required_argument, 0, 'l' },
+        { "ctl-ms",      required_argument, 0, 'm' },
+        { "logger-pause-s", required_argument, 0, 'P' },
         { 0 }
     };
     int c;
@@ -311,6 +433,19 @@ int main(int argc, char **argv)
                 return 2;
             }
             break;
+        case 'l': log_path = optarg; break;
+        case 'm':
+            if (parse_long(optarg, 1, 3600000, &ctl_ms)) {
+                fprintf(stderr, "bad --ctl-ms '%s'\n", optarg);
+                return 2;
+            }
+            break;
+        case 'P':
+            if (parse_long(optarg, 1, 3600, &logger_pause_s)) {
+                fprintf(stderr, "bad --logger-pause-s '%s'\n", optarg);
+                return 2;
+            }
+            break;
         default:
             usage(argv[0]);
             return 2;
@@ -347,13 +482,57 @@ int main(int argc, char **argv)
     exec_ns  = malloc(nsamples * sizeof *exec_ns);
     if (!lateness || !exec_ns) { perror("malloc"); return 1; }
 
-    pthread_t th;
-    int rc = pthread_create(&th, NULL, scan_thread, NULL);
+    int rc = rt_mutex_init_pi(&params_mu);
+    if (rc) {
+        fprintf(stderr, "PI mutex init: %s\n", strerror(rc));
+        return 1;
+    }
+    if (log_path) {
+        log_file = fopen(log_path, "w");
+        if (!log_file) { perror("fopen --log"); return 1; }
+    }
+
+    /* Non-RT helper threads: started first, kept off the scan CPU. */
+    pthread_t th, lth, cth;
+    int have_logger = 0, have_ctl = 0;
+    pthread_attr_t nrt;
+    pthread_attr_init(&nrt);
+    if (rt.cpu >= 0) {
+        cpu_set_t others;
+        CPU_ZERO(&others);
+        long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+        for (long i = 0; i < ncpu; i++)
+            if (i != rt.cpu)
+                CPU_SET(i, &others);
+        if (ncpu > 1)
+            pthread_attr_setaffinity_np(&nrt, sizeof others, &others);
+    }
+    if (log_file) {
+        if ((rc = pthread_create(&lth, &nrt, logger_thread, NULL))) {
+            fprintf(stderr, "logger pthread_create: %s\n", strerror(rc));
+            return 1;
+        }
+        have_logger = 1;
+    }
+    if (ctl_ms) {
+        if ((rc = pthread_create(&cth, &nrt, control_thread, NULL))) {
+            fprintf(stderr, "control pthread_create: %s\n", strerror(rc));
+            return 1;
+        }
+        have_ctl = 1;
+    }
+
+    rc = pthread_create(&th, NULL, scan_thread, NULL);
     if (rc) {
         fprintf(stderr, "pthread_create: %s\n", strerror(rc));
         return 1;
     }
     pthread_join(th, NULL);
+    /* If setup failed the loop never ran; release the helpers either way. */
+    atomic_store_explicit(&scan_done, 1, memory_order_release);
+    if (have_logger) pthread_join(lth, NULL);
+    if (have_ctl)    pthread_join(cth, NULL);
+    if (log_file && fclose(log_file) != 0) { perror("fclose --log"); return 1; }
 
     if (rt_report_errs(&rt, &errs))
         return 1;
@@ -380,6 +559,11 @@ int main(int argc, char **argv)
            (unsigned long long)cycle, exec_overruns, wake_overruns,
            atomic_load(&watchdog) ? "TRIPPED" : "ok",
            (long long)first_overrun_cycle, alarm_rises);
+    if (log_path)
+        printf("log: written=%lu dropped=%llu file=%s\n", log_written,
+               (unsigned long long)ring_dropped(&ring), log_path);
+    if (ctl_ms)
+        printf("control: updates=%lu (PI mutex)\n", ctl_updates);
     printf("lateness us: min=%.1f mean=%.1f p50=%.1f p99=%.1f p99.9=%.1f max=%.1f\n",
            lat.min / 1e3, lat.mean / 1e3, lat.p50 / 1e3, lat.p99 / 1e3,
            lat.p999 / 1e3, lat.max / 1e3);
