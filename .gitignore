@@ -2,4 +2,6 @@ periodic
 scan
 inversion
 results/*.csv
+results/ablation/*.csv
+results/outliers/
 __pycache__/

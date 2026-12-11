@@ -49,6 +49,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -113,6 +114,11 @@ static long     exec_overruns;            /* cycles over budget */
 static long     wake_overruns;            /* distinct late-wake episodes */
 static long     alarm_rises;              /* alarm 0->1 transitions (self-check) */
 static int64_t  first_overrun_cycle = -1;
+
+/* Scan-thread resource usage over the timed loop only (getrusage deltas).
+ * minflt/majflt must be 0 (prefaulted + locked); invol_cs counts times the
+ * scan thread was preempted by something else. */
+static long ru_minflt, ru_majflt, ru_vol_cs, ru_invol_cs;
 
 /* Logging: static ring (3 MB .bss), written by the scan thread only. */
 static struct ring ring;
@@ -234,14 +240,19 @@ static void *scan_thread(void *arg)
     if (setup_failed)
         return NULL;
 
+    struct rusage ru0, ru1;
+
     cycle = 0;
     alarm_rises = 0;
     tags[T_ALARM].v.b = 0;
 
     struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    clock_gettime(CLOCK_MONOTONIC, &next);   /* first vDSO clock read faults in its data page */
     ts_add_ns(&next, period_ns);
 
+    /* Baseline AFTER the first clock read, so the unavoidable one-time vDSO
+     * page fault is outside the measured window. */
+    getrusage(RUSAGE_THREAD, &ru0);
     int in_wake_overrun = 0;
     for (size_t i = 0; i < nsamples; i++) {
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR)
@@ -286,6 +297,11 @@ static void *scan_thread(void *arg)
         cycle++;
         ts_add_ns(&next, period_ns);   /* exactly one period, never now+period */
     }
+    getrusage(RUSAGE_THREAD, &ru1);
+    ru_minflt   = ru1.ru_minflt  - ru0.ru_minflt;
+    ru_majflt   = ru1.ru_majflt  - ru0.ru_majflt;
+    ru_vol_cs   = ru1.ru_nvcsw   - ru0.ru_nvcsw;
+    ru_invol_cs = ru1.ru_nivcsw  - ru0.ru_nivcsw;
     atomic_store_explicit(&scan_done, 1, memory_order_release);
     return NULL;
 }
@@ -564,6 +580,8 @@ int main(int argc, char **argv)
                (unsigned long long)ring_dropped(&ring), log_path);
     if (ctl_ms)
         printf("control: updates=%lu (PI mutex)\n", ctl_updates);
+    printf("scan thread: minflt=%ld majflt=%ld voluntary_cs=%ld involuntary_cs=%ld\n",
+           ru_minflt, ru_majflt, ru_vol_cs, ru_invol_cs);
     printf("lateness us: min=%.1f mean=%.1f p50=%.1f p99=%.1f p99.9=%.1f max=%.1f\n",
            lat.min / 1e3, lat.mean / 1e3, lat.p50 / 1e3, lat.p99 / 1e3,
            lat.p999 / 1e3, lat.max / 1e3);

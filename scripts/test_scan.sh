@@ -31,6 +31,8 @@ check "watchdog: 50 injected stalls -> exec_overruns=50, TRIPPED" \
 out=$($T/scan --duration 3 --cpu "$CPU")
 check "clean run: watchdog ok, 0 exec overruns" \
       '[ "$(field "$out" watchdog)" = ok ] && [ "$(field "$out" exec_overruns)" = 0 ]'
+check "no page faults inside the timed loop (minflt=0 majflt=0)" \
+      '[ "$(field "$out" minflt)" = 0 ] && [ "$(field "$out" majflt)" = 0 ]'
 
 out=$($T/scan_small --duration 6 --cpu "$CPU" --log $T/l2.csv --logger-pause-s 4)
 check "stuck logger: ring full -> drops counted, scan finished all cycles" \
@@ -44,7 +46,7 @@ if command -v strace >/dev/null; then
     # In the loop, the scan thread may only call clock_nanosleep (its resumed
     # halves show as "<..."). Setup and thread exit calls come outside the loop.
     bad=$(awk -v t="$tid" '$1==t{ if(!s && $2 ~ /^clock_nanosleep/) s=1; if(s){split($2,a,"("); print a[1]} }' $T/st \
-          | grep -vE '^(clock_nanosleep|<\.\.\.|rt_sigprocmask|madvise|exit|\+\+\+)$' | sort -u)
+          | grep -vE '^(clock_nanosleep|<\.\.\.|getrusage|rt_sigprocmask|madvise|exit|\+\+\+)$' | sort -u)
     check "scan loop makes only clock_nanosleep syscalls (no futex/write/mmap)" '[ -z "$bad" ]'
     [ -n "$bad" ] && echo "      unexpected: $bad"
 else

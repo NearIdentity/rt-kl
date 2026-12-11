@@ -141,3 +141,30 @@ model, isolation settings, load definition (`scripts/load.sh`), and the date.
 - `stress-ng` load is a proxy; the production load (network I/O, the OPC UA stack
   itself) should be added to the loaded configuration once it exists.
 - A longer soak (hours) is the only way to find rare multi-ms events.
+
+## 9. Isolated-core campaign (hybrid i7-12650H, 4+ cores)
+Order of work. All scripts need root. Use AC power. Details of each tool are in the script headers.
+
+1. **Topology.** `lscpu -e` and `cat /sys/devices/system/cpu/cpu3/topology/thread_siblings_list`.
+   On a Hyper-Threaded P-core CPU 3 shares a physical core with a sibling (probably CPU 2); a busy sibling
+   is a major jitter source. `rt_isolate_install.sh` warns about it and offers `--also-sibling`.
+2. **Install the persistent config** (boot parameters + boot-time governor/IRQ service), then reboot:
+   ```bash
+   sudo scripts/rt_isolate_install.sh --cpu 3 --dry-run
+   sudo scripts/rt_isolate_install.sh --cpu 3
+   sudo reboot
+   cat /proc/cmdline; sudo rt-kl-apply --dry-run     # verify
+   ```
+   Undo with `--uninstall`.
+3. **Functional check of the runtime:** `make && scripts/test_scan.sh 3`.
+4. **Tuning ladder** (docs/ablation.md is generated from it). Steps 0-4 need no reboot, steps 5-7 need the
+   matching boot parameters (the script refuses to run a mislabelled row):
+   ```bash
+   for s in 0 1 2 3 4; do sudo scripts/run_ablation.sh --step $s --duration 600; done
+   # reinstall with --nohz-full / --also-sibling and reboot for steps 6 and 7
+   python3 scripts/ablation_table.py
+   ```
+   Repeat any pair of rows within about 20% of each other.
+5. **Priority inversion:** `sudo scripts/run_inversion.sh --cpu 3` (result: docs/priority-inversion.md).
+6. **Outliers:** `sudo scripts/outlier_probe.sh --cpu 3 --duration 600 --load --tracers 60` (method: docs/outlier-attribution.md).
+
