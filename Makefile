@@ -1,8 +1,12 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -pthread
+# -z now: resolve all symbols at startup so no lazy-binding stall in the loop.
+LDFLAGS += -Wl,-z,now
 .PHONY: all clean
-all: periodic
-periodic: src/periodic.c
-	$(CC) $(CFLAGS) -o $@ $<
+all: periodic scan
+periodic: src/periodic.c src/rt_common.c src/rt_common.h
+	$(CC) $(CFLAGS) -o $@ src/periodic.c src/rt_common.c $(LDFLAGS)
+scan: src/scan.c src/rt_common.c src/rt_common.h
+	$(CC) $(CFLAGS) -o $@ src/scan.c src/rt_common.c $(LDFLAGS) -lm
 clean:
-	rm -f periodic
+	rm -f periodic scan
