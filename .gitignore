@@ -1,4 +1,5 @@
 periodic
 scan
+inversion
 results/*.csv
 __pycache__/
